@@ -1,7 +1,14 @@
 """Fetch K-ETS trading data from KRX ETS platform (ets.krx.co.kr).
 
 Downloads daily price data using KRX's OTP-based API.
-Data range: 2024-01 to present (to fill the gap after existing 2015-2023 data).
+
+By default only the months that can still change are requested: from one
+month before the latest date already in the DB up to the current month
+(a few requests per run). Pass --full to re-fetch everything from 2024-01
+(about 36 months, two requests each).
+
+If the server answers HTTP 403 the run stops at once and sends no further
+requests; the next run picks up where the DB left off.
 """
 
 import json
@@ -53,6 +60,35 @@ def is_intraday(date_str: str) -> bool:
     return date_str == now.strftime("%Y-%m-%d") and now.hour < 16
 
 
+FIRST_YEAR, FIRST_MONTH = 2024, 1
+
+
+class Blocked(Exception):
+    """The server refused the request (HTTP 403); stop sending requests."""
+
+
+def first_month_to_fetch(conn: sqlite3.Connection, full: bool) -> tuple[int, int]:
+    """First (year, month) to request.
+
+    Default: one month before the older of the two tables' latest dates, so a
+    month that was only partly loaded is re-read and corrected. Falls back to
+    2024-01 when a table is empty, and never goes earlier than 2024-01.
+    """
+    if full:
+        return FIRST_YEAR, FIRST_MONTH
+    latest = []
+    for table in ("kets_daily_price", "kets_kau_ohlcv"):
+        d = conn.execute(f"SELECT MAX(date) FROM {table}").fetchone()[0]
+        if not d:
+            return FIRST_YEAR, FIRST_MONTH
+        latest.append(d)
+    y, m = int(min(latest)[:4]), int(min(latest)[5:7])
+    m -= 1
+    if m < 1:
+        y, m = y - 1, 12
+    return max((y, m), (FIRST_YEAR, FIRST_MONTH))
+
+
 def fetch_month(session: requests.Session, year: int, month: int) -> list[dict]:
     """Fetch one month of data from KRX ETS."""
     from calendar import monthrange
@@ -69,6 +105,8 @@ def fetch_month(session: requests.Session, year: int, month: int) -> list[dict]:
 
     if otp_resp.status_code != 200:
         print(f"  OTP failed: {otp_resp.status_code}")
+        if otp_resp.status_code == 403:
+            raise Blocked("OTP request returned 403")
         return []
 
     # Fetch data with OTP
@@ -82,6 +120,8 @@ def fetch_month(session: requests.Session, year: int, month: int) -> list[dict]:
 
     if data_resp.status_code != 200 or not data_resp.text:
         print(f"  Data fetch failed: {data_resp.status_code}")
+        if data_resp.status_code == 403:
+            raise Blocked("data request returned 403")
         return []
 
     try:
@@ -185,18 +225,9 @@ def main():
     print(f"=== K-ETS Data Fetcher (KRX ETS) ===")
     print(f"DB: {DB_PATH}")
 
-    # Date range: 2024-01 to current month
-    start_year, start_month = 2024, 1
+    full = "--full" in sys.argv[1:]
     now = datetime.now()
     end_year, end_month = now.year, now.month
-
-    # Setup session
-    session = requests.Session()
-    session.headers.update(HEADERS)
-
-    # Visit page first to get session cookie
-    session.get(PAGE_URL, timeout=10)
-    print(f"Session established. Cookies: {len(session.cookies)}")
 
     conn = sqlite3.connect(str(DB_PATH))
 
@@ -204,14 +235,35 @@ def main():
     existing = conn.execute("SELECT MAX(date) FROM kets_daily_price").fetchone()[0]
     print(f"Existing data up to: {existing}")
 
+    # Date range: default = last month already in the DB .. current month
+    start_year, start_month = first_month_to_fetch(conn, full)
+    print(f"Range: {start_year}-{start_month:02d} .. {end_year}-{end_month:02d}"
+          f"{' (full)' if full else ''}")
+
+    # Setup session
+    session = requests.Session()
+    session.headers.update(HEADERS)
+
     total_daily = 0
     total_ohlcv = 0
 
+    # Visit page first to get session cookie
+    page_resp = session.get(PAGE_URL, timeout=10)
+    print(f"Session established. Cookies: {len(session.cookies)}")
+    blocked = page_resp.status_code == 403
+    if blocked:
+        print(f"  Page request failed: {page_resp.status_code}")
+        print("\nBLOCKED: page request returned 403. Stopping without further requests.")
+
     y, m = start_year, start_month
-    while (y, m) <= (end_year, end_month):
+    while not blocked and (y, m) <= (end_year, end_month):
         print(f"\nFetching {y}-{m:02d}...", end=" ", flush=True)
 
-        items = fetch_month(session, y, m)
+        try:
+            items = fetch_month(session, y, m)
+        except Blocked as e:
+            print(f"\nBLOCKED: {e}. Stopping without further requests.")
+            break
         print(f"{len(items)} records", end="")
 
         if items:
