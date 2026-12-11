@@ -1,0 +1,18 @@
+data/*
+!data/korea_ets.db
+.env
+.security-allowlist.json
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+# このリポジトリと無関係なPC(WSL)復旧用スクリプト。誤って本ディレクトリに保存されたもの (2026-08-16)
+wsl_debug.py
+wsl_fix.py
+# local AI-assistant work directories (not part of the published dataset)
+*-worktrees/
+# unrelated local file kept out of the repository
+Events on the Potential Applications of AI Technologies.pptx
